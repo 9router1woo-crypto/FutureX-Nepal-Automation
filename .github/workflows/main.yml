@@ -1,0 +1,31 @@
+
+name: FutureX Nepal - Plugin Autopilot
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  scaffold:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run ChatGPT Codex Plugin Autopilot
+        id: autopilot
+        uses: imMamdouhaboammar/chatgpt-codex-plugin-autopilot@v0.8.0
+        with:
+          path: '.'
+          action: 'analyze'
+          create-pr: true
+          pr-title: 'FutureX Nepal: ChatGPT and Codex Plugin Scaffold'
+          pr-branch: 'plugin-autopilot/futurex-scaffold'
+          output-dir: 'dist'
+          fail-on-error: 'true'
+          summary: 'true'
