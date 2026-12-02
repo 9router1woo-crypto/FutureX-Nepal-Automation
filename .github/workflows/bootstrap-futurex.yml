@@ -1,0 +1,275 @@
+
+name: FutureX Nepal - Bootstrap Project
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create FutureX project files
+        shell: bash
+        run: |
+          mkdir -p scripts assets/media assets/audio assets/subtitles assets/branding output .github/workflows
+
+          cat > requirements.txt <<'EOF'
+          Pillow>=10.0
+          google-api-python-client>=2.120
+          google-auth>=2.28
+          google-auth-oauthlib>=1.2
+          google-auth-httplib2>=0.2
+          EOF
+
+          cat > .gitignore <<'EOF'
+          .env
+          *.mp4
+          *.mov
+          *.wav
+          *.mp3
+          *.srt
+          *.png
+          *.jpg
+          output/*
+          !output/.gitkeep
+          token.json
+          client_secret*.json
+          credentials*.json
+          __pycache__/
+          .venv/
+          EOF
+
+          touch output/.gitkeep
+          touch assets/media/.gitkeep assets/audio/.gitkeep assets/subtitles/.gitkeep assets/branding/.gitkeep
+
+          cat > scripts/render_video.py <<'PY'
+          import argparse
+          import subprocess
+          from pathlib import Path
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--input", required=True)
+          p.add_argument("--output", required=True)
+          p.add_argument("--format", choices=["short", "long"], default="short")
+          p.add_argument("--audio")
+          p.add_argument("--subtitles")
+          a = p.parse_args()
+
+          src = Path(a.input)
+          out = Path(a.output)
+          out.parent.mkdir(parents=True, exist_ok=True)
+          if not src.exists():
+              raise SystemExit(f"Input not found: {src}")
+
+          if a.format == "short":
+              vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p"
+          else:
+              vf = "scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p"
+
+          if a.subtitles:
+              sub = Path(a.subtitles)
+              if not sub.exists():
+                  raise SystemExit(f"Subtitle file not found: {sub}")
+              vf += f",subtitles={sub.as_posix()}"
+
+          cmd = ["ffmpeg", "-y", "-i", str(src)]
+          if a.audio:
+              if not Path(a.audio).exists():
+                  raise SystemExit(f"Audio file not found: {a.audio}")
+              cmd += ["-i", a.audio, "-map", "0:v:0", "-map", "1:a:0", "-shortest"]
+          else:
+              cmd += ["-map", "0:v:0", "-map", "0:a?"]
+
+          cmd += ["-vf", vf, "-c:v", "libx264", "-preset", "veryfast",
+                  "-crf", "23", "-c:a", "aac", "-b:a", "160k",
+                  "-movflags", "+faststart", str(out)]
+          subprocess.run(cmd, check=True)
+          print(f"Rendered: {out}")
+          PY
+
+          cat > scripts/generate_thumbnail.py <<'PY'
+          import argparse
+          import subprocess
+          from pathlib import Path
+          from PIL import Image, ImageDraw
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--input", required=True)
+          p.add_argument("--output", required=True)
+          p.add_argument("--title", default="FutureX Nepal")
+          a = p.parse_args()
+
+          out = Path(a.output)
+          out.parent.mkdir(parents=True, exist_ok=True)
+          frame = out.with_suffix(".frame.jpg")
+          subprocess.run(["ffmpeg", "-y", "-ss", "1", "-i", a.input,
+                          "-frames:v", "1", str(frame)], check=True)
+          im = Image.open(frame).convert("RGB")
+          im = im.resize((1280, 720))
+          overlay = Image.new("RGBA", im.size, (0, 0, 0, 90))
+          im = Image.alpha_composite(im.convert("RGBA"), overlay)
+          draw = ImageDraw.Draw(im)
+          draw.text((55, 590), a.title[:70], fill="white", stroke_width=2, stroke_fill="black")
+          im.convert("RGB").save(out, quality=92)
+          frame.unlink(missing_ok=True)
+          print(f"Thumbnail: {out}")
+          PY
+
+          cat > scripts/transcribe.py <<'PY'
+          import argparse
+          import whisper
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--input", required=True)
+          p.add_argument("--output", required=True)
+          p.add_argument("--model", default="base")
+          p.add_argument("--language", default="hi")
+          a = p.parse_args()
+
+          model = whisper.load_model(a.model)
+          result = model.transcribe(a.input, language=a.language)
+          def stamp(seconds):
+              ms = int(seconds * 1000)
+              h, ms = divmod(ms, 3600000)
+              m, ms = divmod(ms, 60000)
+              s, ms = divmod(ms, 1000)
+              return f"{h:02}:{m:02}:{s:02},{ms:03}"
+          with open(a.output, "w", encoding="utf-8") as f:
+              for i, seg in enumerate(result["segments"], 1):
+                  f.write(f"{i}\n{stamp(seg['start'])} --> {stamp(seg['end'])}\n{seg['text'].strip()}\n\n")
+          print(f"Subtitles: {a.output}")
+          PY
+
+          cat > scripts/upload_youtube.py <<'PY'
+          import argparse, json, os
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          p = argparse.ArgumentParser()
+          p.add_argument("--video", required=True)
+          p.add_argument("--title", required=True)
+          p.add_argument("--description", default="Explore Tomorrow, Today. | FutureX Nepal")
+          p.add_argument("--privacy", choices=["private", "unlisted", "public"], default="private")
+          a = p.parse_args()
+
+          token_json = os.environ.get("YOUTUBE_TOKEN_JSON")
+          if not token_json:
+              raise SystemExit("Missing YOUTUBE_TOKEN_JSON secret. Upload not attempted.")
+          info = json.loads(token_json)
+          creds = Credentials.from_authorized_user_info(
+              info, scopes=["https://www.googleapis.com/auth/youtube.upload"])
+          youtube = build("youtube", "v3", credentials=creds)
+          body = {"snippet": {"title": a.title, "description": a.description,
+                              "categoryId": "28"},
+                  "status": {"privacyStatus": a.privacy}}
+          media = MediaFileUpload(a.video, mimetype="video/*", resumable=True)
+          result = youtube.videos().insert(part="snippet,status",
+                                           body=body, media_body=media).execute()
+          print("Uploaded video ID:", result.get("id"))
+          PY
+
+          cat > .github/workflows/video-check.yml <<'EOF'
+          name: FutureX Video Pipeline Check
+          on:
+            workflow_dispatch:
+          permissions:
+            contents: read
+          jobs:
+            validate:
+              runs-on: ubuntu-latest
+              steps:
+                - uses: actions/checkout@v4
+                - uses: actions/setup-python@v5
+                  with:
+                    python-version: "3.11"
+                - name: Install FFmpeg and dependencies
+                  run: |
+                    sudo apt-get update
+                    sudo apt-get install -y ffmpeg
+                    pip install -r requirements.txt
+                - name: Validate scripts
+                  run: |
+                    python -m py_compile scripts/*.py
+                    ffmpeg -version
+                    python scripts/render_video.py --help
+                    python scripts/generate_thumbnail.py --help
+                    python scripts/upload_youtube.py --help
+          EOF
+
+          cat > .github/workflows/plugin-autopilot.yml <<'EOF'
+          name: FutureX Plugin Autopilot
+          on:
+            workflow_dispatch:
+          permissions:
+            contents: write
+            pull-requests: write
+          jobs:
+            autopilot:
+              runs-on: ubuntu-latest
+              steps:
+                - uses: actions/checkout@v4
+                - name: Analyze and scaffold plugin
+                  uses: imMamdouhaboammar/chatgpt-codex-plugin-autopilot@v0.8.0
+                  with:
+                    path: "."
+                    action: "analyze"
+                    create-pr: true
+                    pr-title: "FutureX Nepal ChatGPT/Codex Plugin"
+                    pr-branch: "plugin-autopilot/futurex-scaffold"
+                    fail-on-error: "true"
+                    summary: "true"
+          EOF
+
+          cat > README.md <<'EOF'
+          # FutureX Nepal Automation
+          Explore Tomorrow, Today.
+
+          Free-first hybrid phone + cloud video production starter.
+
+          ## Included
+          - FFmpeg 1080p vertical Shorts and 16:9 video renderer.
+          - Whisper subtitle generator (install openai-whisper locally).
+          - Pillow thumbnail generator.
+          - YouTube upload helper using OAuth token JSON.
+          - GitHub Actions validation and Plugin Autopilot workflows.
+
+          ## Local setup
+          Install Python 3.11+, FFmpeg and dependencies:
+          pip install -r requirements.txt
+
+          Example:
+          python scripts/render_video.py --input assets/media/clip.mp4 --output output/short.mp4 --format short
+
+          Thumbnail:
+          python scripts/generate_thumbnail.py --input output/short.mp4 --output output/thumb.jpg --title "FutureX Nepal"
+
+          Subtitles:
+          pip install openai-whisper
+          python scripts/transcribe.py --input assets/media/clip.mp4 --output assets/subtitles/clip.srt --language hi
+
+          ## YouTube
+          Upload is not scheduled or automatic by default. Complete Google OAuth yourself and store a refreshable authorized-user token JSON in the GitHub Actions secret YOUTUBE_TOKEN_JSON. Never commit OAuth files. The upload script defaults to private visibility.
+
+          ## Limits
+          GitHub-hosted runners are not guaranteed GPU compute or exact schedules. Ten Shorts plus two long videos daily is a target, not a free-tier guarantee. This is a media-template renderer, not text-to-video generation. Use only media and music you own or are licensed to use.
+          EOF
+
+      - name: Commit generated project
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Bootstrap FutureX Nepal video automation and plugin workflows"
+            git push
+          fi
